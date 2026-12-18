@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"go/format"
@@ -11,9 +12,11 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -42,39 +45,51 @@ type InterfaceDesc struct {
 }
 
 func main() {
-	info, err := getModuleInfo(os.Getenv("MOCKTAIL_TEST_PATH"))
-	if err != nil {
-		log.Fatal("get module path", err)
-	}
-
 	var exported bool
 	flag.BoolVar(&exported, "e", false, "generate exported mocks")
 	flag.Parse()
+
+	err := run(exported)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(exported bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	info, err := getModuleInfo(ctx, os.Getenv("MOCKTAIL_TEST_PATH"))
+	if err != nil {
+		return fmt.Errorf("get module path: %w", err)
+	}
 
 	root := info.Dir
 
 	err = os.Chdir(root)
 	if err != nil {
-		log.Fatalf("Chdir: %v", err)
+		return fmt.Errorf("chdir: %w", err)
 	}
 
-	model, err := walk(root, info.Path)
+	model, err := walk(ctx, root, info.Path)
 	if err != nil {
-		log.Fatalf("walk: %v", err)
+		return fmt.Errorf("walk: %w", err)
 	}
 
 	if len(model) == 0 {
-		return
+		return nil
 	}
 
 	err = generate(model, exported)
 	if err != nil {
-		log.Fatalf("generate: %v", err)
+		return fmt.Errorf("generate: %w", err)
 	}
+
+	return nil
 }
 
 //nolint:gocognit,gocyclo // The complexity is expected.
-func walk(root, moduleName string) (map[string]PackageDesc, error) {
+func walk(ctx context.Context, root, moduleName string) (map[string]PackageDesc, error) {
 	model := make(map[string]PackageDesc)
 
 	err := filepath.WalkDir(root, func(fp string, d fs.DirEntry, err error) error {
@@ -131,8 +146,9 @@ func walk(root, moduleName string) (map[string]PackageDesc, error) {
 
 			pkgs, err := packages.Load(
 				&packages.Config{
-					Mode: packages.NeedTypes,
-					Dir:  root,
+					Context: ctx,
+					Mode:    packages.NeedTypes,
+					Dir:     root,
 				},
 				importPath,
 			)
